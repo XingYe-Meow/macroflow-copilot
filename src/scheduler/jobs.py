@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
+import httpx
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.schedulers.base import BaseScheduler
 from apscheduler.schedulers.blocking import BlockingScheduler
@@ -35,12 +37,22 @@ from src.ingestion.fred_alfred import FredAlfredIngestor
 from src.ingestion.nyfed_markets import NyFedMarketsIngestor
 from src.ingestion.ofr_fed_ebp import OfrFedEbpIngestor
 from src.ingestion.treasury_fiscal import TreasuryFiscalIngestor
+from src.notifications.feishu import (
+    FeishuDeliveryResult,
+    NotificationFactsDTO,
+    capture_previous_public_state,
+    log_delivery,
+    project_snapshot_record,
+    send_feishu_notification,
+)
 from src.storage.db import MacroFlowDB
 from src.storage.models import ensure_utc_timestamp
 
 ET_TZ = ZoneInfo("America/New_York")
 DEFAULT_MISFIRE_GRACE_TIME_S = 1800
 _DB_WRITE_LOCK = threading.RLock()
+_FEISHU_NOTIFY_JOB_ID = "post_close_market_criticality"
+_LOGGER = logging.getLogger("src.scheduler.jobs")
 _CFTC_TRACKED_CODES = ("043602", "13874A", "097741", "099741")
 _FRED_DAILY_RATES_CODES = ("IORB", "SOFR", "EFFR", "DGS10", "DGS2", "T10Y2Y", "T10YIE", "BAMLH0A0HYM2", "BAA10Y")
 _FRED_H41_CODES = ("WALCL", "WDTGAL", "WRESBAL", "RRPONTSYD")
@@ -472,6 +484,7 @@ def run_job_once(
     ingestor_overrides: Mapping[str, Any] | None = None,
     settings: Settings | None = None,
     snapshot_export_path: Path | None = None,
+    feishu_client: httpx.Client | None = None,
 ) -> JobExecutionResult:
     """Execute one scheduled job synchronously with thread-safe DuckDB locking."""
     if job_id not in JOB_REGISTRY:
@@ -507,11 +520,30 @@ def run_job_once(
         )
 
     handler = _JOB_HANDLERS[job_id]
+    eligible_job = job_id == _FEISHU_NOTIFY_JOB_ID
+    notify_enabled = (
+        cfg.feishu_webhook_url is not None and cfg.feishu_signing_secret is not None
+    )
+    capture_previous = eligible_job and notify_enabled and as_of_timestamp is None
+    previous_dto: NotificationFactsDTO | None = None
+    current_dto: NotificationFactsDTO | None = None
+    notification_skip_reason: str | None = None
     t0 = time.perf_counter()
     try:
         with _DB_WRITE_LOCK:
             with MacroFlowDB(effective_db_path) as db:
                 db.init_schema()
+                if capture_previous:
+                    try:
+                        previous_dto = capture_previous_public_state(
+                            db, before_as_of=as_of_utc
+                        )
+                    except Exception as exc:
+                        previous_dto = None
+                        _LOGGER.warning(
+                            "feishu_previous_state_unavailable error_type=%s",
+                            type(exc).__name__,
+                        )
                 rows, snap_id, details, warnings = handler(
                     db,
                     cfg,
@@ -519,8 +551,60 @@ def run_job_once(
                     ingestor_overrides,
                     snapshot_export_path=snapshot_export_path,
                 )
-        finished = datetime.now(UTC)
+                if capture_previous and snap_id is not None:
+                    try:
+                        record = db.get_facts_snapshot_by_id(snap_id)
+                        if record is None:
+                            notification_skip_reason = "snapshot_missing"
+                        else:
+                            current_dto = project_snapshot_record(record)
+                    except Exception as exc:
+                        notification_skip_reason = "projection_error"
+                        _LOGGER.warning(
+                            "feishu_notification_projection_failed error_type=%s",
+                            type(exc).__name__,
+                        )
         status: Literal["OK", "PARTIAL_WARNING"] = "PARTIAL_WARNING" if warnings else "OK"
+        if eligible_job:
+            if notification_skip_reason is not None:
+                delivery = FeishuDeliveryResult(
+                    status="SKIPPED", reason_code=notification_skip_reason
+                )
+                log_delivery(delivery, snapshot_id=snap_id)
+            elif not notify_enabled:
+                delivery = FeishuDeliveryResult(
+                    status="DISABLED", reason_code="not_configured"
+                )
+                log_delivery(delivery, snapshot_id=snap_id)
+            elif as_of_timestamp is not None:
+                delivery = FeishuDeliveryResult(
+                    status="SKIPPED", reason_code="explicit_as_of"
+                )
+                log_delivery(delivery, snapshot_id=snap_id)
+            elif current_dto is None:
+                delivery = FeishuDeliveryResult(
+                    status="SKIPPED", reason_code="no_snapshot"
+                )
+                log_delivery(delivery, snapshot_id=snap_id)
+            else:
+                try:
+                    delivery = send_feishu_notification(
+                        current_dto,
+                        settings=cfg,
+                        previous=previous_dto,
+                        compute_status=status,
+                        client=feishu_client,
+                    )
+                except Exception as exc:
+                    delivery = FeishuDeliveryResult(
+                        status="UNKNOWN", reason_code="unexpected_error"
+                    )
+                    _LOGGER.warning(
+                        "feishu_notification_error error_type=%s", type(exc).__name__
+                    )
+                    log_delivery(delivery, snapshot_id=snap_id)
+            details["feishu_notification"] = delivery.model_dump()
+        finished = datetime.now(UTC)
         return JobExecutionResult(
             job_id=job_id,
             status=status,

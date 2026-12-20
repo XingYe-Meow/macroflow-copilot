@@ -4,9 +4,16 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_FEISHU_WEBHOOK_HOSTS = frozenset({"open.feishu.cn", "open.larksuite.com"})
+_FEISHU_WEBHOOK_PATH_PREFIX = "/open-apis/bot/v2/hook/"
+_FEISHU_WEBHOOK_TOKEN_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+)
 
 
 class Settings(BaseSettings):
@@ -17,6 +24,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
+        hide_input_in_errors=True,
     )
 
     fred_api_key: str | None = Field(default=None, alias="FRED_API_KEY")
@@ -36,6 +44,12 @@ class Settings(BaseSettings):
     llm_temperature: float = Field(default=0.1, ge=0.0, le=1.0, alias="LLM_TEMPERATURE")
     llm_max_tokens: int = Field(default=4096, ge=256, le=65536, alias="LLM_MAX_TOKENS")
     llm_timeout_s: float = Field(default=60.0, gt=0.0, alias="LLM_TIMEOUT_SECONDS")
+
+    feishu_webhook_url: SecretStr | None = Field(default=None, alias="FEISHU_WEBHOOK_URL")
+    feishu_signing_secret: SecretStr | None = Field(default=None, alias="FEISHU_SIGNING_SECRET")
+    feishu_timeout_seconds: float = Field(
+        default=3.0, gt=0.0, le=5.0, alias="FEISHU_TIMEOUT_SECONDS"
+    )
 
     db_path: Path = Field(default=Path("data/macroflow.duckdb"), alias="MACROFLOW_DB_PATH")
     parquet_dir: Path = Field(default=Path("data/parquet"), alias="MACROFLOW_PARQUET_DIR")
@@ -93,6 +107,8 @@ class Settings(BaseSettings):
         "anthropic_api_key",
         "llm_api_key",
         "llm_base_url",
+        "feishu_webhook_url",
+        "feishu_signing_secret",
         mode="before",
     )
     @classmethod
@@ -100,3 +116,42 @@ class Settings(BaseSettings):
         if isinstance(v, str) and not v.strip():
             return None
         return v
+
+    @model_validator(mode="after")
+    def _validate_feishu_config(self) -> Settings:
+        webhook = self.feishu_webhook_url
+        secret = self.feishu_signing_secret
+        if webhook is None and secret is None:
+            return self
+        if webhook is None:
+            raise ValueError("FEISHU_SIGNING_SECRET 已配置但 FEISHU_WEBHOOK_URL 为空；两项必须同时配置或同时留空")
+        if secret is None:
+            raise ValueError("FEISHU_WEBHOOK_URL 已配置但 FEISHU_SIGNING_SECRET 为空；拒绝无签名发送")
+        self._validate_feishu_webhook_url(webhook.get_secret_value())
+        return self
+
+    @staticmethod
+    def _validate_feishu_webhook_url(url: str) -> None:
+        message = (
+            "FEISHU_WEBHOOK_URL 格式无效：仅允许飞书官方 HTTPS 自定义机器人 webhook 地址"
+            f"（https://open.feishu.cn{_FEISHU_WEBHOOK_PATH_PREFIX}<token>），"
+            "禁止其他 host、端口、userinfo、查询串或 fragment"
+        )
+        if url != url.strip() or any(ord(ch) < 0x21 or ord(ch) == 0x7F for ch in url):
+            raise ValueError(message)
+        try:
+            parts = urlsplit(url)
+            port = parts.port
+        except ValueError:
+            raise ValueError(message) from None
+        if parts.scheme != "https" or parts.hostname not in _FEISHU_WEBHOOK_HOSTS:
+            raise ValueError(message)
+        if parts.username is not None or parts.password is not None or port is not None:
+            raise ValueError(message)
+        if parts.query or parts.fragment or "?" in url or "#" in url:
+            raise ValueError(message)
+        if not parts.path.startswith(_FEISHU_WEBHOOK_PATH_PREFIX):
+            raise ValueError(message)
+        token = parts.path[len(_FEISHU_WEBHOOK_PATH_PREFIX):]
+        if not token or any(ch not in _FEISHU_WEBHOOK_TOKEN_CHARS for ch in token):
+            raise ValueError(message)
