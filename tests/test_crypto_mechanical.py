@@ -167,7 +167,7 @@ def test_rotation(a, b, label):
 def test_migration_and_revision(db):
     db.migrate_crypto_mechanical()
     db.migrate_crypto_mechanical()
-    assert len(db.list_tables()) == 9
+    assert len(db.list_tables()) == 10
     db.upsert_crypto_venue_metrics([venue(), venue()])
     db.upsert_crypto_venue_metrics(
         [venue(price=121).model_copy(update={"release_timestamp": T + H})]
@@ -529,7 +529,7 @@ def test_migration_matches_offline_sql(db):
     from src.storage.db import SCHEMA_MECHANICAL_FLOWS_SQL_PATH
 
     schema = SCHEMA_MECHANICAL_FLOWS_SQL_PATH.read_text(encoding="utf8")
-    assert schema[schema.index("-- RFC-002:") :] == Path(
+    assert schema.split("-- BEGIN RFC-002\n")[1].split("-- END RFC-002")[0] == Path(
         "docs/migrations/003_crypto_mechanical.sql"
     ).read_text(encoding="utf8")
     db.conn.execute("drop table crypto_venue_metrics;drop table crypto_etf_daily_flows")

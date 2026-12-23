@@ -93,6 +93,14 @@ from src.mcp_server.tools_efficiency import (  # noqa: E402
     execute_get_market_efficiency_regime,
     register_efficiency_tools,
 )
+from src.mcp_server.tools_us_mechanical import (  # noqa: E402
+    US_CAL,
+    US_FIELDS,
+    US_SNAP,
+    execute_us,
+    register_us_tools,
+    validate_us,
+)
 from src.storage.db import MacroFlowDB  # noqa: E402
 from src.storage.models import ThesisDirectionLiteral, ensure_utc_timestamp  # noqa: E402
 
@@ -121,6 +129,8 @@ TOOL_NAMES: tuple[str, ...] = (
     "audit_trading_journal_by_efficiency",
     SNAP,
     MAP,
+    US_SNAP,
+    US_CAL,
 )
 
 _PURE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -206,8 +216,8 @@ def _audited(method):
         try:
             return method(self, *args, **kwargs)
         except Exception as exc:
-            if method.__name__ in (SNAP, MAP):
-                self._reject_crypto(method.__name__, scope, exc)
+            if method.__name__ in (SNAP, MAP, US_SNAP, US_CAL):
+                self._reject_mechanical(method.__name__, scope, exc)
             self._record_rejection(method.__name__, scope)
             raise
         finally:
@@ -229,6 +239,8 @@ class _AuditedServer(MCPServer):
                 and not isinstance(arguments["as_of_ts"], str)
             ):
                 raise ValueError("INVALID_ARGUMENTS")
+            if name in US_FIELDS:
+                validate_us(name, arguments)
             fields = {
                 SNAP: {"as_of_ts"},
                 MAP: set(),
@@ -258,8 +270,8 @@ class _AuditedServer(MCPServer):
                 raise RuntimeError("AUDIT_UNAVAILABLE")
             return result
         except Exception as exc:
-            if name in (SNAP, MAP):
-                self.service._reject_crypto(name, scope, exc)
+            if name in (SNAP, MAP, US_SNAP, US_CAL):
+                self.service._reject_mechanical(name, scope, exc)
             try:
                 self.service._record_rejection(name, scope)
             except Exception:
@@ -295,12 +307,12 @@ class MacroFlowReadOnlyService:
             else default_allowed_csv_roots()
         )
 
-    def _reject_crypto(self, name: str, scope: AuditScope, exc: Exception) -> None:
+    def _reject_mechanical(self, name: str, scope: AuditScope, exc: Exception) -> None:
         code = "REQUEST_REJECTED"
         # MCP wraps deliberate ToolError values with its own tool-name prefix.
         for err in (exc, exc.__cause__):
             if isinstance(err, ToolError) and str(err) in {
-                "CRYPTO_NOT_MIGRATED",
+                "US_NOT_MIGRATED" if name in US_FIELDS else "CRYPTO_NOT_MIGRATED",
                 "REQUEST_REJECTED",
             }:
                 code = str(err)
@@ -991,6 +1003,18 @@ class MacroFlowReadOnlyService:
         return execute_crypto(self, MAP)
 
     @_audited
+    def get_us_mechanical_snapshot(
+        self, symbol: str = "SPX", as_of_date: str | None = None
+    ) -> McpResponseEnvelope:
+        return execute_us(self, US_SNAP, symbol=symbol, as_of_date=as_of_date)
+
+    @_audited
+    def get_vol_control_rolloff_calendar(
+        self, symbol: str = "SPX", horizon_days: int = 10
+    ) -> McpResponseEnvelope:
+        return execute_us(self, US_CAL, symbol=symbol, horizon_days=horizon_days)
+
+    @_audited
     def get_market_efficiency_regime(
         self,
         symbol: str,
@@ -1036,7 +1060,7 @@ def create_mcp_server(
     name: str = "macroflow-copilot",
     allowed_csv_roots: Sequence[Path] | None = None,
 ) -> tuple[MCPServer, MacroFlowReadOnlyService]:
-    """Build the strictly read-only MCPServer with exact 5 Resources and 9 Tools."""
+    """Build the strictly read-only MCPServer with exact 5 Resources and 11 Tools."""
     service = MacroFlowReadOnlyService(
         db_path=db_path,
         db=db,
@@ -1215,6 +1239,7 @@ def create_mcp_server(
     register_efficiency_tools(mcp, service, READ_ONLY_TOOL_ANNOTATIONS)
 
     register_crypto_tools(mcp, service, READ_ONLY_TOOL_ANNOTATIONS)
+    register_us_tools(mcp, service, READ_ONLY_TOOL_ANNOTATIONS)
     return mcp, service
 
 

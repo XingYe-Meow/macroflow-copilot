@@ -392,6 +392,31 @@ SERIES_REGISTRY.update(
 )
 
 
+# Independent overlays, excluded from the regime backbone.
+US_COT = {"ES": "CFTC:TFF_FUT_13874A", "NQ": "CFTC:TFF_FUT_209742"}
+US_DAILY = {
+    "US:SPX_CLOSE": "INDEX_POINTS",
+    "US:SPY_CLOSE": "USD_PRICE",
+    "US:VIX": "DECIMAL_RATE",
+    "US:VIX3M": "DECIMAL_RATE",
+    "US:VIX_TERM_RATIO": "RATIO",
+    "US:SPX_GEX_GROSS": "USD_PER_1PCT",
+    "US:SPY_GEX_GROSS": "USD_PER_1PCT",
+    "US:SPX_GEX_FLIP": "INDEX_POINTS",
+    "US:SPY_GEX_FLIP": "USD_PRICE",
+}
+for _contract, _sid in US_COT.items():
+    SERIES_REGISTRY[_sid] = SeriesSpec(
+        series_id=_sid,
+        source="CFTC",
+        raw_code=_sid.split("_")[-1],
+        description=f"{_contract} leveraged funds",
+        raw_unit=RawUnit.CONTRACTS,
+        canonical_unit=CanonicalUnit.CONTRACTS,
+        release_rule=ReleaseScheduleRule.CFTC_FRIDAY_1530_ET,
+    )
+
+
 class LpplsProfileConfig(BaseModel):
     pos_bubble_window: tuple[int, int]
     neg_bubble_window: tuple[int, int]

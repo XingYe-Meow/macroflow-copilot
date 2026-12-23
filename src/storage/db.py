@@ -27,6 +27,7 @@ from src.storage.models import (
     ensure_utc_timestamp,
     validate_efficiency_symbol,
 )
+from src.storage.us_mechanical_models import OptionChainSnapshot
 
 SCHEMA_SQL_PATH = Path(__file__).with_name("schema.sql")
 SCHEMA_MECHANICAL_FLOWS_SQL_PATH = Path(__file__).with_name("schema_mechanical_flows.sql")
@@ -42,6 +43,7 @@ ALLOWED_TABLES: frozenset[str] = frozenset(
         "market_efficiency_metrics",
         "crypto_venue_metrics",
         "crypto_etf_daily_flows",
+        "us_option_chain_snapshots",
     }
 )
 
@@ -507,7 +509,9 @@ class MacroFlowDB:
             """
             SELECT snapshot_id, as_of_timestamp, regime_state, regime_probs, plumbing_status, payload
             FROM facts_snapshots
-            ORDER BY as_of_timestamp DESC
+            ORDER BY as_of_timestamp DESC,
+                     try_cast(payload->>'$.us_mechanical.release_timestamp' AS TIMESTAMPTZ) DESC NULLS LAST,
+                     snapshot_id DESC
             LIMIT 1
             """
         ).fetchone()
@@ -530,7 +534,9 @@ class MacroFlowDB:
             """
             SELECT snapshot_id, as_of_timestamp, regime_state, regime_probs, plumbing_status
             FROM facts_snapshots
-            ORDER BY as_of_timestamp DESC
+            ORDER BY as_of_timestamp DESC,
+                     try_cast(payload->>'$.us_mechanical.release_timestamp' AS TIMESTAMPTZ) DESC NULLS LAST,
+                     snapshot_id DESC
             LIMIT ?
             """,
             [limit],
@@ -760,9 +766,153 @@ class MacroFlowDB:
             Path(__file__).with_name("schema_efficiency_versions.sql").read_text(encoding="utf8")
         )
 
-    def migrate_crypto_mechanical(self) -> None:
+    @staticmethod
+    def _mechanical_segment(name: str) -> str:
         sql = SCHEMA_MECHANICAL_FLOWS_SQL_PATH.read_text(encoding="utf8")
-        self._migrate(sql[sql.index("-- RFC-002:") :])
+        start, end = f"-- BEGIN {name}", f"-- END {name}"
+        if sql.count(start) != 1 or sql.count(end) != 1 or sql.index(start) >= sql.index(end):
+            raise ValueError("INVALID_MIGRATION_BOUNDARIES")
+        section = sql.split(start)[1].split(end)[0]
+        if "-- BEGIN RFC-" in section or "-- END RFC-" in section:
+            raise ValueError("OVERLAPPING_MIGRATIONS")
+        return section
+
+    def migrate_crypto_mechanical(self) -> None:
+        self._migrate(self._mechanical_segment("RFC-002"))
+
+    def migrate_us_mechanical(self) -> None:
+        self._migrate(self._mechanical_segment("RFC-003"))
+
+    def has_us_mechanical(self) -> bool:
+        return {"raw_series", "us_option_chain_snapshots"} <= set(self.list_tables())
+
+    def upsert_us_option_chain_snapshots(self, records: Sequence[OptionChainSnapshot]) -> int:
+        count = 0
+        for r in sorted(records, key=lambda x: x.release_timestamp):
+            previous = self.conn.execute(
+                """
+                SELECT release_timestamp,content_hash FROM us_option_chain_snapshots
+                WHERE symbol=? AND observation_ts=? AND release_timestamp<=?
+                ORDER BY release_timestamp DESC LIMIT 1
+            """,
+                [r.symbol, r.observation_ts, r.release_timestamp],
+            ).fetchone()
+            digest = r.content_hash
+            if previous:
+                if previous[1] == digest:
+                    continue
+                if previous[0] == r.release_timestamp:
+                    raise ValueError("VERSION_CONFLICT")
+            self.conn.execute(
+                """
+                INSERT INTO us_option_chain_snapshots
+                (symbol,observation_ts,release_timestamp,observation_date,provider,spot_price,
+                 contracts_json,contract_count,content_hash,metadata)
+                VALUES (?,?,?,?,?,?,?,?,?,?)
+            """,
+                [
+                    r.symbol,
+                    r.observation_ts,
+                    r.release_timestamp,
+                    r.day,
+                    r.provider,
+                    r.spot_price,
+                    json.dumps([c.model_dump(mode="json") for c in r.contracts]),
+                    len(r.contracts),
+                    digest,
+                    json.dumps(r.metadata),
+                ],
+            )
+            count += 1
+        return count
+
+    def upsert_us_daily_series(self, records: Sequence[RawSeriesRecord]) -> int:
+        if not records:
+            return 0
+        from src.config.series_registry import US_COT, US_DAILY
+
+        ids = sorted({r.series_id for r in records})
+        if set(ids) - set(US_DAILY) - set(US_COT.values()):
+            raise ValueError("UNEXPECTED_SERIES")
+        previous = self.conn.execute(
+            """
+            SELECT series_id,observation_date,release_timestamp,value,metadata FROM raw_series
+            WHERE series_id IN (SELECT unnest(?::VARCHAR[])) AND observation_date>=?
+        """,
+            [ids, min(r.observation_date for r in records)],
+        ).fetchall()
+        versions: dict[tuple[str, date], dict[datetime, tuple]] = {}
+
+        def identity(sid: str, value: float | None, meta: dict) -> tuple:
+            if sid in US_COT.values():
+                return (value, meta.get("lev_money_net"), meta.get("asset_mgr_net"))
+            return (value, meta.get("model_version"), meta.get("chain_hash"), meta.get("rate"))
+
+        for sid, d, t, value, meta in previous:
+            versions.setdefault((sid, d), {})[t] = identity(sid, value, json.loads(meta or "{}"))
+        batch = []
+        for r in sorted(records, key=lambda x: x.release_timestamp):
+            sid, d, t = r.series_id, r.observation_date, r.release_timestamp
+            group = versions.setdefault((sid, d), {})
+            key = identity(sid, r.value, r.metadata)
+            last = max((v for v in group if v <= t), default=None)
+            if last and group[last] == key:
+                continue
+            if t in group:
+                raise ValueError("VERSION_CONFLICT")
+            group[t] = key
+            batch.append((sid, r.source, d, t, r.value, json.dumps(r.metadata, sort_keys=True)))
+        if batch:
+            self.conn.executemany(
+                """
+                INSERT INTO raw_series (series_id,source,observation_date,release_timestamp,value,metadata)
+                VALUES (?,?,?,?,?,?)
+            """,
+                batch,
+            )
+        return len(batch)
+
+    def query_us_option_chain_pit(
+        self, symbol: str, cutoff: datetime, *, through: date | None = None
+    ) -> OptionChainSnapshot | None:
+        t = ensure_utc_timestamp(cutoff)
+        row = self.conn.execute(
+            """
+            SELECT observation_ts,release_timestamp,provider,spot_price,contracts_json,metadata
+            FROM us_option_chain_snapshots
+            WHERE symbol=? AND observation_ts<=? AND release_timestamp<=? AND observation_date<=?
+            ORDER BY observation_ts DESC,release_timestamp DESC LIMIT 1
+        """,
+            [symbol, t, t, through or t.date()],
+        ).fetchone()
+        if row is None:
+            return None
+        return OptionChainSnapshot.model_validate(
+            dict(
+                symbol=symbol,
+                observation_ts=row[0],
+                release_timestamp=row[1],
+                provider=row[2],
+                spot_price=row[3],
+                contracts=json.loads(row[4]),
+                metadata=json.loads(row[5]),
+            )
+        )
+
+    def query_us_market_inputs_pit(
+        self, symbol: str, cutoff: datetime, day: date
+    ) -> dict[str, list[RawSeriesRecord]]:
+        t = ensure_utc_timestamp(cutoff)
+        return {
+            sid: self.query_pit(sid, t, end_date=min(day, t.date()))
+            for sid in (f"US:{symbol}_CLOSE", "US:VIX", "US:VIX3M", "NYFED:SOFR")
+        }
+
+    def query_us_cot_pit(self, cutoff: datetime) -> dict[str, list[RawSeriesRecord]]:
+        from src.config.series_registry import US_COT
+
+        t = ensure_utc_timestamp(cutoff)
+        return {name: self.query_pit(sid, t, end_date=t.date()) for name, sid in US_COT.items()}
 
     def _migrate(self, sql: str) -> None:
         # Compile the single canonical DDL in isolation before touching the target.

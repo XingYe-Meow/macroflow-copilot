@@ -45,6 +45,22 @@ _BINANCE_INTERVAL_MAP: dict[str, tuple[str, int]] = {
 }
 
 
+def yahoo_daily_request(
+    ticker: str, start_date: date, end_date: date
+) -> tuple[str, dict[str, str | int]]:
+    """Build a chart request shared by both daily price consumers."""
+    return f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}", {
+        "period1": int(datetime.combine(start_date, datetime.min.time(), tzinfo=UTC).timestamp()),
+        "period2": int(
+            datetime.combine(
+                end_date + timedelta(days=1), datetime.min.time(), tzinfo=UTC
+            ).timestamp()
+        ),
+        "interval": "1d",
+        "includeAdjustedClose": "true",
+    }
+
+
 def resolve_us10y_series_id() -> str:
     """US10Y strictly reuses FRED:DGS10 rather than duplicate scraping."""
     return "FRED:DGS10"
@@ -200,22 +216,8 @@ class MarketPricesAdapter(BaseIngestor):
 
         Avoids Windows curl_cffi CA-bundle path bugs when repo lives under non-ASCII paths.
         """
-        period1 = int(datetime.combine(start_date, datetime.min.time(), tzinfo=UTC).timestamp())
-        period2 = int(
-            datetime.combine(
-                end_date + timedelta(days=1), datetime.min.time(), tzinfo=UTC
-            ).timestamp()
-        )
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
-        payload = self.get_json(
-            url,
-            params={
-                "period1": period1,
-                "period2": period2,
-                "interval": "1d",
-                "includeAdjustedClose": "true",
-            },
-        )
+        url, params = yahoo_daily_request(ticker, start_date, end_date)
+        payload = self.get_json(url, params=params)
         try:
             result = payload["chart"]["result"][0]
             timestamps = result["timestamp"]

@@ -17,6 +17,8 @@ from src.analytics.models import (
     RiskParityDeleveragingResult,
     RiskParityState,
 )
+from src.analytics.us_mechanical.schemas import UsMechanicalSnapshot
+from src.analytics.us_mechanical.vol_control_engine import leverage, returns, vols
 from src.ingestion.base import is_us_business_day
 from src.storage.db import MacroFlowDB
 from src.storage.models import RawSeriesRecord
@@ -98,7 +100,7 @@ def compute_vol_control_leverage(
         raise ValueError("realized_vol must be strictly positive")
     if target_vol <= 0.0 or max_leverage <= 0.0:
         raise ValueError("target_vol and max_leverage must be strictly positive")
-    return min(max_leverage, target_vol / realized_vol)
+    return leverage(realized_vol, target_vol, max_leverage)
 
 
 def compute_aligned_log_return_stats(
@@ -300,6 +302,7 @@ def evaluate_positioning_flows(
     *,
     target_vol: float = DEFAULT_TARGET_VOL,
     corr_window: int = 60,
+    us_snapshot: UsMechanicalSnapshot | None = None,
 ) -> PositioningFlowsReport:
     """Evaluate systematic risk-parity/vol-control leverage, CFTC crowding, and rebalance flow."""
     warnings: list[DataFreshnessWarning] = []
@@ -313,6 +316,23 @@ def evaluate_positioning_flows(
     n_obs = 0
     current_rp: RiskParityState | None = None
     vc_lev: float | None = None
+    if us_snapshot is not None:
+        if us_snapshot.vol_control:
+            vc_lev = us_snapshot.vol_control.weight
+    else:
+        from src.analytics.us_mechanical.market_data import consecutive, due
+
+        closed = consecutive(spy_rows, due(as_of_timestamp), as_of_timestamp)
+        if len(closed) >= 61:
+            vc_lev = leverage(max(vols(returns(closed))), target_vol)
+    if vc_lev is None:
+        warnings.append(
+            DataFreshnessWarning(
+                code="VOL_INSUFFICIENT_CLOSES",
+                severity="DEGRADED",
+                message="The joint volatility budget needs 61 consecutive closed sessions.",
+            )
+        )
 
     try:
         spy_vol, tlt_vol, spy_tlt_corr, n_obs = compute_aligned_log_return_stats(
@@ -329,8 +349,6 @@ def evaluate_positioning_flows(
             )
         if spy_vol > 0.0 and tlt_vol > 0.0 and spy_tlt_corr > -1.0:
             current_rp = compute_risk_parity_leverage(target_vol, spy_vol, tlt_vol, spy_tlt_corr)
-        if spy_vol > 0.0:
-            vc_lev = compute_vol_control_leverage(spy_vol, target_vol=target_vol)
     except ValueError as exc:
         warnings.append(
             DataFreshnessWarning(
