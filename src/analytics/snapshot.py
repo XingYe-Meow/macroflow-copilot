@@ -26,6 +26,7 @@ from src.analytics.risk_engine import (
     evaluate_all_active_theses,
     evaluate_cross_validation_action,
 )
+from src.analytics.us_mechanical.aggregator import snapshot as us_snapshot
 from src.ingestion.adapters.futures_provider import FuturesQuoteProvider
 from src.storage.db import MacroFlowDB
 from src.storage.models import FactsSnapshotRecord, ensure_utc_timestamp
@@ -53,7 +54,18 @@ def build_facts_payload(
     plumbing = evaluate_liquidity_plumbing(db, as_of_utc)
     rates = evaluate_rates_credit(db, as_of_utc)
     fx = evaluate_fx_offshore(db, as_of_utc, futures_provider=futures_provider)
-    positioning = evaluate_positioning_flows(db, as_of_utc)
+    us = None
+    if db.has_us_mechanical():
+        candidate = us_snapshot(db, "SPX", as_of_utc)
+        # Legacy weekly positioning alone does not opt old databases into the extension.
+        if (
+            candidate.data_coverage.closed_sessions
+            or candidate.gex
+            or candidate.vix is not None
+            or candidate.data_coverage.vix3m_release is not None
+        ):
+            us = candidate
+    positioning = evaluate_positioning_flows(db, as_of_utc, us_snapshot=us)
     criticality = evaluate_criticality_suite(
         db, as_of_utc, assets=tuple(assets), persist=persist
     )
@@ -129,7 +141,15 @@ def build_facts_payload(
         result = crypto_snapshot(db, as_of_utc)
         if result.available:
             crypto = result
+    if us is not None:
+        # Keep the pre-extension identifier untouched when rebuilding the same cutoff.
+        snapshot_id += "_us_" + hashlib.sha256(us.model_dump_json().encode()).hexdigest()[:16]
+        all_warnings.extend(
+            DataFreshnessWarning(code="US_DEGRADED", severity="DEGRADED", message=c)
+            for c in us.degraded_components
+        )
     payload = FactsPayload(
+        us_mechanical=us,
         crypto_mechanical=crypto,
         snapshot_id=snapshot_id,
         as_of_timestamp=as_of_utc,

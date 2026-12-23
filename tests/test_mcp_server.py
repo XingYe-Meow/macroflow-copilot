@@ -234,7 +234,7 @@ def test_mcp_allowlist_and_read_only_tool_annotations() -> None:
         assert {str(r.uri) for r in resources} == set(RESOURCE_URIS)
         assert {t.name for t in tools} == set(TOOL_NAMES)
         assert len(resources) == 5
-        assert len(tools) == 9
+        assert len(tools) == 11
 
         for tool in tools:
             assert tool.annotations is not None

@@ -14,6 +14,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from src.analytics.crypto_mechanical.schemas import Snapshot as CryptoSnapshot
+from src.analytics.us_mechanical.schemas import UsMechanicalSnapshot
 from src.storage.models import (
     BsadfRegimeLiteral,
     PlumbingStatusLiteral,
@@ -493,6 +494,7 @@ class FactsPayload(BaseModel):
     fx_offshore: FxOffshoreReport
     positioning_flows: PositioningFlowsReport
     criticality: CriticalitySummaryReport
+    us_mechanical: UsMechanicalSnapshot | None = Field(default=None, exclude_if=lambda x: x is None)
     crypto_mechanical: CryptoSnapshot | None = Field(default=None, exclude_if=lambda x: x is None)
     data_freshness_warnings: list[DataFreshnessWarning] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
